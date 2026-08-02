@@ -3,11 +3,12 @@
 #include <thread_pool/thread_pool.hpp>
 
 #include <atomic>
-#include <chrono>
 #include <cstdio>
+#include <exception>
 #include <future>
+#include <mutex>
+#include <set>
 #include <stdexcept>
-#include <string>
 #include <thread>
 #include <vector>
 
@@ -51,28 +52,21 @@ int main() {
         p.stop();
     }
 
-    // --- multi-task concurrency: wall-clock speedup over serial ---
-    constexpr int TASKS = 8;
-    const auto work = [] { std::this_thread::sleep_for(std::chrono::milliseconds(50)); };
-
-    auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < TASKS; ++i)
-        work();
-    auto serial = std::chrono::steady_clock::now() - t0;
-
+    // --- multi-task concurrency: 8 tasks spread across the 4 workers ---
     thread_pool pool2(4);
-    auto t1 = std::chrono::steady_clock::now();
-    std::vector<std::future<void>> futs;
-    for (int i = 0; i < TASKS; ++i)
-        futs.push_back(pool2.submit(work));
-    for (auto& f : futs)
+    std::mutex ids_mtx;
+    std::set<std::thread::id> worker_ids;
+    std::vector<std::future<void>> tasks;
+    for (int i = 0; i < 8; ++i) {
+        tasks.push_back(pool2.submit([&] {
+            std::lock_guard<std::mutex> lk(ids_mtx);
+            worker_ids.insert(std::this_thread::get_id());
+        }));
+    }
+    for (auto& f : tasks)
         f.get();
-    auto parallel = std::chrono::steady_clock::now() - t1;
-
-    std::printf("concurrency   : %d x 50ms  serial=%lldms  pool=%lldms\n",
-                TASKS,
-                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(serial).count()),
-                static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(parallel).count()));
+    std::printf("concurrency   : %zu distinct worker threads ran %zu tasks\n",
+                worker_ids.size(), tasks.size());
 
     // --- destructor drains: pending tasks run before the pool is destroyed ---
     std::atomic<int> drained{0};

@@ -50,6 +50,10 @@ TEST_CASE("nested submission without blocking wait") {
         return 7;
     });
     CHECK(fut.get() == 7);
+    // Poll for the inner posts instead of relying on stop()-drain ordering;
+    // exercises the tp_test::wait_until helper (async_utils.hpp).
+    CHECK(tp_test::wait_until([&] { return ran.load() == INNER; },
+                              std::chrono::seconds(2)));
     pool.stop();
     CHECK(ran.load() == INNER);
 }

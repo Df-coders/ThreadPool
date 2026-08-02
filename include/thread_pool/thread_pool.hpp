@@ -52,7 +52,7 @@ public:
     }
 
     // Drains pending tasks (they run to completion), then joins the workers.
-    ~thread_pool() { shutdown(false); }
+    ~thread_pool() { shutdown(shutdown_kind::drain); }
 
     thread_pool(const thread_pool&) = delete;
     thread_pool& operator=(const thread_pool&) = delete;
@@ -76,18 +76,13 @@ public:
             });
         std::future<R> fut = task->get_future();
 
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            if (!accepting_.load())
-                throw std::runtime_error("thread_pool: submit on stopped pool");
-            // If cancel_pending_ flips before this handler runs, it no-ops and
-            // the packaged_task dies -> the future becomes broken_promise.
-            asio::post(io_, [this, task] {
-                if (cancel_pending_.load())
-                    return;
-                (*task)();
-            });
-        }
+        // If cancel_pending_ flips before this handler runs, it no-ops and the
+        // packaged_task dies -> the future becomes broken_promise.
+        enqueue([this, task] {
+            if (cancel_pending_.load())
+                return;
+            (*task)();
+        });
         return fut;
     }
 
@@ -108,41 +103,50 @@ public:
             try {
                 std::apply(std::move(f), std::move(args));
             } catch (...) {
-                if (error_handler_)
-                    error_handler_(std::current_exception());
+                if (auto h = std::atomic_load(&error_handler_))
+                    (*h)(std::current_exception());
                 else
                     std::terminate();
             }
         };
-        {
-            std::lock_guard<std::mutex> lk(mtx_);
-            if (!accepting_.load())
-                throw std::runtime_error("thread_pool: post on stopped pool");
-            asio::post(io_, std::move(bound));
-        }
+        enqueue(std::move(bound));
     }
 
     // Cancel pending submits: futures that never started become broken_promise;
     // already-running tasks finish. Idempotent (safe to call after a prior
     // stop() or from the destructor). After stop(), submit/post throw.
-    void stop() { shutdown(true); }
+    void stop() { shutdown(shutdown_kind::cancel); }
 
     // Set the handler invoked when a post()'d task throws; default is
-    // std::terminate. Each handler snapshots the current handler at the moment
-    // a task throws. Not synchronized: call it before posting tasks that can
-    // throw, not concurrently with tasks running.
+    // std::terminate. Thread-safe: safe to call concurrently with tasks
+    // running — a throwing task observes either the old or the new handler
+    // (copy-on-write via atomic shared_ptr), never a torn state.
     void set_error_handler(std::function<void(std::exception_ptr)> h) {
-        error_handler_ = std::move(h);
+        std::atomic_store(&error_handler_,
+                          std::make_shared<const error_handler>(std::move(h)));
     }
 
 private:
-    void shutdown(bool cancel_pending) {
+    enum class shutdown_kind { drain, cancel };
+
+    // Enqueue a fully-bound handler. The accept/throw contract lives here in
+    // one place: guards accepting_ under mtx_, then posts to the io_context.
+    // Handler may be move-only (asio::post moves it into the queue).
+    template <typename Handler>
+    void enqueue(Handler&& handler) {
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (!accepting_.load())
+            throw std::runtime_error("thread_pool: submit/post on stopped pool");
+        asio::post(io_, std::forward<Handler>(handler));
+    }
+
+    void shutdown(shutdown_kind kind) {
         {
             std::lock_guard<std::mutex> lk(mtx_);
             // Idempotent: stop() may already have shut down (destructor re-runs).
             if (!accepting_.exchange(false))
                 return;
-            cancel_pending_.store(cancel_pending);
+            cancel_pending_.store(kind == shutdown_kind::cancel);
         }
         work_.reset(); // allow run() to return once the queue drains
         for (auto& t : threads_)
@@ -150,13 +154,15 @@ private:
                 t.join();
     }
 
+    using error_handler = std::function<void(std::exception_ptr)>;
+
     asio::io_context io_;
     asio::executor_work_guard<asio::io_context::executor_type> work_;
     std::vector<std::thread> threads_;
     std::atomic<bool> accepting_{true};
     std::atomic<bool> cancel_pending_{false};
     std::mutex mtx_; // serializes submit/post against shutdown
-    std::function<void(std::exception_ptr)> error_handler_;
+    std::shared_ptr<const error_handler> error_handler_;
 };
 
 } // namespace threadpool

@@ -43,6 +43,14 @@ TEST_CASE("submit supports move-only callable and arguments") {
     CHECK(fut.get() == 70);
 }
 
+TEST_CASE("submit supports a move-only callable") {
+    thread_pool pool(2);
+    // The callable itself is move-only: a lambda move-capturing a unique_ptr.
+    auto mover = [p = std::make_unique<int>(7)]() { return *p * 10; };
+    auto fut = pool.submit(std::move(mover));
+    CHECK(fut.get() == 70);
+}
+
 TEST_CASE("submit forwards arguments") {
     thread_pool pool(2);
     auto fut = pool.submit([](int a, int b, int c) { return a + b + c; }, 1, 2, 3);

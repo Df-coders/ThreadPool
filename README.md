@@ -53,11 +53,15 @@ public:
     explicit thread_pool(std::size_t n = std::thread::hardware_concurrency());
     ~thread_pool();  // 析构排空:已提交任务跑完后再 join
 
-    template <typename F, typename... Args>
+    template <typename F, typename... Args,
+              typename = std::enable_if_t<std::is_invocable_v<
+                  std::decay_t<F>, std::decay_t<Args>...>>>
     auto submit(F&& f, Args&&... args)
         -> std::future<std::invoke_result_t<std::decay_t<F>, std::decay_t<Args>...>>;
 
-    template <typename F, typename... Args>
+    template <typename F, typename... Args,
+              typename = std::enable_if_t<std::is_invocable_v<
+                  std::decay_t<F>, std::decay_t<Args>...>>>
     void post(F&& f, Args&&... args);
 
     void stop();
@@ -103,7 +107,7 @@ pool.set_error_handler([](std::exception_ptr ep) {
 });
 ```
 
-处理器在任务执行线程内、任务抛异常时被调用。`set_error_handler` 本身未加锁,应在提交可能抛异常的任务之前设置,勿与任务并发设置。
+处理器在任务执行线程内、任务抛异常时被调用。`set_error_handler` 是线程安全的:可与任务并发调用,抛异常的任务看到的是旧或新处理器之一,不会读到撕裂状态(copy-on-write 的原子 shared_ptr)。
 
 ### 嵌套提交与死锁
 
