@@ -1,0 +1,2 @@
+add_executable(thread_pool_example example.cpp)
+target_link_libraries(thread_pool_example PRIVATE thread_pool)

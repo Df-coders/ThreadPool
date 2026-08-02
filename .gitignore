@@ -1,0 +1,12 @@
+# Build output
+/build/
+
+# Compiled binaries / objects
+*.exe
+*.dll
+*.o
+*.obj
+*.a
+
+# Local Claude Code settings (personal, not shared)
+.claude/settings.local.json
