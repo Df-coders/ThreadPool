@@ -1,6 +1,6 @@
-# thread_pool — 基于 Asio 的 C++17 header-only 线程池
+# thread_pool — 零依赖的 C++17 header-only 线程池
 
-一个固定大小的通用任务线程池,构建于 standalone [Asio](https://think-async.com/Asio/) 之上。仅一个头文件,`#include` 即用,向池提交任意可调用对象,同步取回结果或即发即弃。
+一个固定大小的通用任务线程池,仅依赖 C++17 标准库(`std::thread` / `std::mutex` / `std::condition_variable`)。零第三方依赖,仅一个头文件,`#include` 即用,向池提交任意可调用对象,同步取回结果或即发即弃。内部机制见 [ADR-0001](docs/adr/0001-pure-std-threadpool-backend.md)。
 
 ```cpp
 threadpool::thread_pool pool(4);
@@ -19,9 +19,7 @@ std::printf("%d\n", fut.get());                // 42
 
 ## 要求
 
-- C++17
-- standalone Asio(本仓库已 vendor `third_party/asio-1.38.2`,无需安装;未 vendor 时请自行提供)
-- Windows / MinGW g++:链接 `ws2_32 mswsock`;定义 `_WIN32_WINNT=0x0601`。**必须定义 `ASIO_DISABLE_SMALL_BLOCK_RECYCLING`**:MinGW(winpthreads)下 asio 1.38.2 的线程局部回收分配器在跨线程 post/run 时会崩溃(见 `.scratch/threadpool` issue 02)。
+- C++17(仅标准库,零第三方依赖)
 
 ## CMake 接入
 
@@ -34,14 +32,12 @@ target_link_libraries(<your_target> PUBLIC thread_pool)
 #include <thread_pool/thread_pool.hpp>
 ```
 
-`thread_pool` 是一个 `INTERFACE` target,自动携带 include 路径、`ASIO_STANDALONE`、`ASIO_DISABLE_SMALL_BLOCK_RECYCLING`、`_WIN32_WINNT=0x0601` 等宏与 Winsock 链接。
+`thread_pool` 是一个 `INTERFACE` target,自动携带 include 路径;无任何编译宏或额外链接需求。
 
 ### 不通过 CMake 手动编译
 
 ```bash
-g++ -std=c++17 your.cpp -I include -I third_party/asio-1.38.2 \
-    -DASIO_STANDALONE -DASIO_DISABLE_SMALL_BLOCK_RECYCLING -D_WIN32_WINNT=0x0601 -DNOMINMAX \
-    -lws2_32 -lmswsock -pthread
+g++ -std=c++17 your.cpp -I include
 ```
 
 ## API 概览
@@ -111,7 +107,7 @@ pool.set_error_handler([](std::exception_ptr ep) {
 
 ### 嵌套提交与死锁
 
-任务内可再向**同一池** `submit`/`post`,池是 reentrant 的。死锁风险:
+任务内可再向**同一池** `submit`/`post`:worker 在锁外执行任务,任务向队列压入即被同池调度,天然允许。死锁风险:
 
 > 若一个 worker 在任务内**阻塞等待**另一个尚未被调度的 future,且池内所有线程都被此类任务占满,则死锁。
 
@@ -120,7 +116,7 @@ pool.set_error_handler([](std::exception_ptr ep) {
 ## 示例与测试
 
 - **示例**:`examples/example.cpp` — 演示 submit(结果/异常)、post(即发即弃/错误处理器)、多任务并发加速、析构排空。
-- **测试**:`tests/` — doctest v2.5.3,13 个用例 17 断言(单测 7 + 并发 3 + 生命周期 3),CTest 注册。
+- **测试**:`tests/` — doctest v2.5.3,14 个用例 19 断言(submit 6 + post 2 + 并发 3 + 生命周期 3),CTest 注册。
 
 ```bash
 cmake -S . -B build -G Ninja

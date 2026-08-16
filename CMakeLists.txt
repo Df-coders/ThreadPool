@@ -4,33 +4,14 @@ project(thread_pool LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# --- asio: standalone, header-only dependency (vendored) ---
-# Layout: third_party/asio-1.38.2/asio.hpp, so the include dir is the dir itself.
-add_library(asio INTERFACE)
-target_include_directories(asio INTERFACE
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/asio-1.38.2")
-target_compile_definitions(asio INTERFACE
-    ASIO_STANDALONE
-    # REQUIRED on MinGW g++ (winpthreads): asio's thread-local small-block
-    # recycling allocator (detail/thread_info_base.hpp) corrupts its cache under
-    # cross-thread post/run — intermittent segfault at thread_info_base.hpp:153,
-    # reproducible with >=2 worker threads + per-iteration io_context. Verified
-    # on MinGW g++ 15.1 + asio 1.38.2; disabling the cache fixes it (8/8 stable).
-    # Whether this is MinGW-specific is tracked in issue 08-recycling-allocator-verify.
-    ASIO_DISABLE_SMALL_BLOCK_RECYCLING
-    _WIN32_WINNT=0x0601
-    NOMINMAX)
-if(WIN32)
-    target_link_libraries(asio INTERFACE ws2_32 mswsock)
-endif()
-
-# --- thread_pool: the library itself (header-only) ---
+# --- thread_pool: the library itself (header-only, zero third-party deps) ---
 # Consumers: target_link_libraries(<target> PUBLIC thread_pool)
 #            #include <thread_pool/thread_pool.hpp>
+# The standalone-Asio backend was removed per
+# docs/adr/0001-pure-std-threadpool-backend.md (pure C++17 standard library).
 add_library(thread_pool INTERFACE)
 target_include_directories(thread_pool INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(thread_pool INTERFACE asio)
 
 if(MINGW)
     # MinGW-w64: statically link the toolchain runtime (libgcc/libstdc++/
