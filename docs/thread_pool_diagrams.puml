@@ -1,0 +1,234 @@
+' ============================================================================
+' ThreadPool 学习用 PlantUML 图集
+'
+' 覆盖: ① 类结构  ② submit/post 交互流程  ③ 关闭机制(stop vs 析构)
+'       ④ Worker 状态机  ⑤ 线程池生命周期
+'
+' 渲染方式(任选其一):
+'   - VS Code PlantUML 插件(jebbs.plantuml) -> Alt+D 预览
+'   - 在线: plantuml.com/plantuml
+'   - 命令行: java -jar plantuml.jar docs/thread_pool_diagrams.puml
+'
+' 预览提示(重要):
+'   - Alt+D 预览的是"光标所在的那张图"——请先把光标点进某个 @startuml 块内
+'     (例如点 @startuml thread_pool_class 这一行),否则停在顶部注释区会报
+'     "No valid diagram found here!"
+'   - 想一次看全部 5 张: Ctrl+Shift+P -> "PlantUML: Export Document Diagrams",
+'     导出到 docs/diagrams/ 后直接打开 SVG;或 "PlantUML: Generate Links for Document"。
+'   - 已渲染好的 SVG 也可直接看: docs/diagrams/*.svg
+'
+' 若中文显示为方块: 在每个 @startuml 块开头加一行
+'   skinparam defaultFontName "Microsoft YaHei"   (Windows)
+'   skinparam defaultFontName "Noto Sans CJK SC"  (Linux/macOS)
+'
+' 依据: include/thread_pool/thread_pool.hpp (2026-08-16 纯 std 后端)
+' ============================================================================
+
+' ----------------------------------------------------------------------------
+' ① 类结构: 类型擦除 + 核心成员
+' ----------------------------------------------------------------------------
+@startuml thread_pool_class
+title ① 类结构 — 类型擦除与核心成员
+
+class thread_pool {
+  - queue_ : deque<unique_ptr<task>>
+  - mtx_ : mutex              «guards queue_/accepting_/stopping_»
+  - cv_ : condition_variable
+  - accepting_ : bool = true
+  - stopping_ : bool = false
+  - threads_ : vector<thread>
+  - error_handler_ : shared_ptr<const error_handler>
+  --
+  + thread_pool(size_t n = hardware_concurrency())
+  + ~thread_pool()            «shutdown(false): 排空»
+  + submit(F&&, Args&&...) : future<R>
+  + post(F&&, Args&&...)
+  + stop()                    «shutdown(true): 取消»
+  + set_error_handler(function<void(exception_ptr)>)
+  --
+  - worker_loop()
+  - enqueue(unique_ptr<task>)
+  - shutdown(bool cancel)
+  - current_error_handler()
+}
+
+abstract class task {
+  + cancellable : bool    «submit=true / post=false»
+  --
+  + run()
+}
+
+class "submit_task<R>" as ST {
+  - pt_ : shared_ptr<packaged_task<R()>>
+  --
+  + run()    «(*pt_)() 异常进 future»
+}
+
+class "post_task<F>" as POT {
+  - owner_ : thread_pool*
+  - f_ : F                  «绑定的 callable+args»
+  --
+  + run()    «异常 → 当前 error handler»
+}
+
+class "std::packaged_task<R()>" as PT {
+  + get_future() : future<R>
+  + operator()()
+}
+
+note bottom of thread_pool
+  关键不变量: 每个 task 恰好归属一处
+  队列 / worker 手中 / 清扫中 — 三者其一
+end note
+
+task <|-- ST
+task <|-- POT
+ST *-- PT
+POT --> thread_pool : owner_ 运行期读 handler
+thread_pool o-- task : queue_ 以 unique_ptr 持有
+@enduml
+
+' ----------------------------------------------------------------------------
+' ② 交互流程: submit(要结果) / post(不关心结果)
+' ----------------------------------------------------------------------------
+@startuml submit_post_flow
+title ② 交互流程 — submit 需要结果 / post 不关心结果
+
+actor 调用者
+participant "thread_pool" as TP
+participant "queue_ / mtx_ / cv_" as Q
+participant "Worker 线程" as W
+participant "packaged_task\n共享状态" as PT
+
+== submit : 需要结果 ==
+调用者 -> TP : submit(f, args...)
+activate TP
+TP -> TP : 构造 packaged_task<R()>\nlambda 按值捕获 f 与 args(支持 move-only)
+TP -> PT : get_future() 先领小票\n(future 与 packaged_task 共享状态)
+TP -> Q : enqueue(unique_ptr<submit_task<R>>): lock_guard 上锁
+activate Q
+alt accepting_ == true
+  Q -> Q : queue_.push_back(std::move(t))\ncv_.notify_one()
+else accepting_ == false(已 stop)
+  Q --> TP : 抛 std::runtime_error
+end
+deactivate Q
+TP --> 调用者 : 返回 future<R>
+deactivate TP
+
+W -> Q : cv_.wait 醒来\n(条件: stopping_ 或 !queue_.empty())
+W -> Q : 锁内: queue_.empty() 则 return 退出(仅 stopping_ 时)\n否则 t=move(queue_.front()); queue_.pop_front()
+W -> Q : 出锁域, unique_lock 析构 → 解锁
+W -> PT : 锁外 t->run() → (*pt_)()\n返回值/异常写入共享状态
+PT --> W : 完成
+W --> W : 回到循环: 队列非空就继续取\n空则等待; stopping_ 且空 → 退出
+
+调用者 -> PT : fut.get() 阻塞
+PT --> 调用者 : 返回值 / 重抛任务异常
+hnote over PT : 若任务被 stop() 清扫\n→ broken_promise
+
+== post : 不关心结果 ==
+调用者 -> TP : post(f, args...)
+TP -> TP : 构造 bound lambda(按值捕获 f 与 args)\npost_task(this, bound): cancellable=false
+TP -> Q : enqueue(unique_ptr<post_task>): lock_guard 上锁
+Q -> Q : push_back + cv_.notify_one()  «accepting_ 检查同上»
+W -> Q : 锁内 pop, 出锁域后 t->run()\n→ f_()(锁外)
+alt f_() 抛异常
+  W -> W : current_error_handler()\n有 → 调用之\n无 → std::terminate()
+end
+@enduml
+
+' ----------------------------------------------------------------------------
+' ③ 关闭机制: stop() 取消式 vs 析构 排空式
+' ----------------------------------------------------------------------------
+@startuml shutdown_flow
+title ③ 关闭机制 — stop() 取消式 vs 析构 排空式
+
+actor 调用者
+participant "thread_pool" as TP
+participant "queue_ / mtx_" as Q
+participant "Workers" as W
+participant "调用者持有的 Future" as F
+
+== stop() : 取消 pending submit ==
+调用者 -> TP : stop()  →  shutdown(cancel=true)
+activate TP
+TP -> Q : 上锁
+Q --> TP : accepting_=false, stopping_=true\nremove_if + erase 清扫 submit_task
+TP -> F : 被清扫的 packaged_task 析构\n→ future 变 broken_promise
+deactivate TP
+TP -> W : cv_.notify_all()
+W -> Q : 排空剩余 post(不可清扫)
+W --> TP : 队列空 → worker 退出
+TP -> TP : join 所有 worker(幂等)
+
+== ~thread_pool() : 排空 ==
+调用者 -> TP : 析构  →  shutdown(cancel=false)
+activate TP
+TP -> Q : accepting_=false, stopping_=true(不清扫)
+deactivate TP
+TP -> W : cv_.notify_all()
+W -> Q : 排空全部任务(含 submit), 直到队列空
+W --> TP : worker 退出
+TP -> TP : join 所有 worker
+
+note over TP, W
+  已运行的 worker 手中的任务必然跑完:
+  pop 与清扫在同一 mutex 下互斥
+  →「每任务恰好归属一处」不变量
+end note
+@enduml
+
+' ----------------------------------------------------------------------------
+' ④ Worker 状态机: worker_loop()
+' ----------------------------------------------------------------------------
+@startuml worker_state
+title ④ Worker 线程状态机 — worker_loop()
+
+[*] --> 阻塞等待 : 线程启动
+
+阻塞等待 --> 决策 : cv_.wait 谓词为真\n(stopping_ 或 队列非空)
+决策 --> 退出 : queue_.empty()\n(此时必为 stopping_)
+决策 --> 弹出任务 : 队列非空
+弹出任务 --> 执行任务 : 锁外 t->run()
+执行任务 --> 阻塞等待 : run() 结束, 回到循环头部
+
+退出 --> [*]
+
+note right of 阻塞等待
+  持有 unique_lock<mutex> 调用:
+  cv_.wait(lk, { return stopping_ || !queue_.empty(); })
+end note
+
+note right of 执行任务
+  锁外执行 → 多 worker 真正并行
+  submit 任务异常被 packaged_task 吸收进 future
+  post 任务异常走 error handler
+end note
+@enduml
+
+' ----------------------------------------------------------------------------
+' ⑤ 线程池生命周期: accepting_ / stopping_
+' ----------------------------------------------------------------------------
+@startuml pool_state
+title ⑤ 线程池生命周期 — accepting_ / stopping_
+
+[*] --> 运行中 : 构造, 起 n 个 worker(n==0 钳到 1)
+
+运行中 --> 已关闭 : stop()\nshutdown(cancel=true)\n清扫 pending submit
+运行中 --> 已关闭 : 析构\nshutdown(cancel=false)\n排空(不清扫)
+
+已关闭 --> 已回收 : 队列空 → worker 全退出\njoin_all 完成
+已回收 --> [*]
+
+note right of 已关闭
+  accepting_ = false, stopping_ = true
+  此后 submit/post → 抛 runtime_error
+  正在运行的任务照常执行完
+end note
+
+note right of 已回收
+  幂等: accepting_ 只在第一次关闭时翻转
+  stop() 之后再析构 = 空操作(无二次 join)
+end note
+@enduml

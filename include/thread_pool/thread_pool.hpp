@@ -1,20 +1,20 @@
-// ============================================================================
-// threadpool: C++17 header-only thread pool built on the standard library.
+﻿// ============================================================================
+// threadpool：基于 C++17 标准库的 header-only 线程池。
 //
 //   namespace threadpool { class thread_pool; }
 //
-// Fixed-size pool of worker threads around a mutex+condvar task queue.
+// 固定大小的 worker 线程池，核心是 mutex + condition_variable 任务队列。
 //
-//   - submit(f, args...) -> std::future<R>   (exceptions land in the future)
-//   - post(f, args...) fire-and-forget       (exceptions go to the error handler)
-//   - Nested submission to the same pool is allowed (deadlock risk documented)
-//   - Destructor drains pending tasks; stop() cancels pending submits
-//   - Callables are invoked as rvalues: move-only / const / &&-qualified
-//     operator() supported; a callable whose operator() only accepts lvalues
-//     (& / const&) is a compile error
+//   - submit(f, args...) -> std::future<R>   （任务异常存进 future）
+//   - post(f, args...) 发后即忘（fire-and-forget）  （任务异常交给错误处理器）
+//   - 允许向同一个池嵌套投递任务（死锁风险已在文档中说明）
+//   - 析构函数排空待完成任务；stop() 取消尚未开始的 submit 任务
+//   - 可调用对象以右值方式调用：支持 move-only 以及 const / && 限定的
+//     operator()；如果可调用对象的 operator() 只能以左值调用
+//     （& / const& 限定），则是编译错误
 //
-// Zero third-party dependencies — only the C++17 standard library. The previous
-// standalone-Asio backend was replaced per docs/adr/0001-pure-std-threadpool-backend.md.
+// 零第三方依赖 —— 只用 C++17 标准库。原先的 standalone-Asio 后端已按
+// docs/adr/0001-pure-std-threadpool-backend.md 替换。
 // ============================================================================
 #pragma once
 
@@ -39,8 +39,8 @@ namespace threadpool {
 
 class thread_pool {
 public:
-    // Fixed-size pool; n == 0 is clamped to 1 (hardware_concurrency() can
-    // report 0 when the platform can't probe it). Defaults to that value.
+    // 固定大小的线程池；n == 0 会被改成 1（平台探测不到时 hardware_concurrency()
+    // 可能返回 0）。默认值就是 hardware_concurrency() 的结果。
     explicit thread_pool(std::size_t n = std::thread::hardware_concurrency()) {
         if (n == 0)
             n = 1;
@@ -49,17 +49,17 @@ public:
             threads_.emplace_back([this] { worker_loop(); });
     }
 
-    // Drains pending tasks (they run to completion), then joins the workers.
+    // 排空待完成的任务（让它们全部执行完），然后等待（join）所有 worker 线程结束。
     ~thread_pool() { shutdown(/*cancel=*/false); }
 
     thread_pool(const thread_pool&) = delete;
     thread_pool& operator=(const thread_pool&) = delete;
 
-    // Submit a task; returns std::future<R>. Exceptions thrown by the task are
-    // stored in the future. Throws std::runtime_error if called after stop().
+    // 提交一个任务；返回 std::future<R>。任务抛出的异常会存进这个 future。
+    // 在 stop() 之后再调用会抛出 std::runtime_error。
     //
-    // The callable and args are captured by value (move-only supported) and the
-    // callable is invoked as an rvalue via std::apply(std::move(f), ...).
+    // 可调用对象和参数按值捕获（支持 move-only），并通过
+    // std::apply(std::move(f), ...) 以右值方式调用可调用对象。
     template <typename F, typename... Args,
               typename = std::enable_if_t<std::is_invocable_v<
                   std::decay_t<F>, std::decay_t<Args>...>>>
@@ -67,9 +67,9 @@ public:
         -> std::future<std::invoke_result_t<std::decay_t<F>, std::decay_t<Args>...>> {
         using R = std::invoke_result_t<std::decay_t<F>, std::decay_t<Args>...>;
 
-        // packaged_task owns the (move-only) callable and wires the future:
-        // invoking it runs the task, and any exception is stored in the shared
-        // state the returned future reads.
+        // packaged_task 持有（可能只能移动的）可调用对象，并接通 future：
+        // 调用它就会执行任务，任务抛出的任何异常都会存进返回的 future
+        // 读取的那块共享状态里。
         auto pt = std::make_shared<std::packaged_task<R()>>(
             [f = std::forward<F>(f),
              args = std::make_tuple(std::forward<Args>(args)...)]() mutable -> R {
@@ -81,18 +81,18 @@ public:
         return fut;
     }
 
-    // Post a task fire-and-forget. Task exceptions are handed to the error
-    // handler (set_error_handler); the default handler is std::terminate.
-    // Throws std::runtime_error if called after stop().
+    // 投递一个“发后即忘”（fire-and-forget）任务。任务异常交给错误处理器
+    // （set_error_handler）；默认处理器是 std::terminate。
+    // 在 stop() 之后再调用会抛出 std::runtime_error。
     //
-    // Unlike submit, queued posts are NOT cancelled by stop() — fire-and-forget
-    // work that has already been accepted drains to completion.
+    // 与 submit 不同，队列中等待的 post 任务不会被 stop() 取消 —— 已经接收的
+    // “发后即忘”任务会被排空、执行完。
     template <typename F, typename... Args,
               typename = std::enable_if_t<std::is_invocable_v<
                   std::decay_t<F>, std::decay_t<Args>...>>>
     void post(F&& f, Args&&... args) {
-        // Bind the callable + args by value (move-only supported); the user
-        // callable is invoked as an rvalue via std::apply(std::move(f), ...).
+        // 把可调用对象和参数按值绑定（支持 move-only）；用户的可调用对象
+        // 通过 std::apply(std::move(f), ...) 以右值方式调用。
         auto bound = [f = std::forward<F>(f),
                       args = std::make_tuple(std::forward<Args>(args)...)]() mutable {
             std::apply(std::move(f), std::move(args));
@@ -100,15 +100,15 @@ public:
         enqueue(std::make_unique<post_task<decltype(bound)>>(this, std::move(bound)));
     }
 
-    // Cancel pending submits: futures that never started become broken_promise;
-    // already-running tasks finish. Idempotent (safe to call after a prior
-    // stop() or from the destructor). After stop(), submit/post throw.
+    // 取消尚未开始的 submit 任务：对应的 future 会变成 broken_promise；
+    // 已经在运行的任务会执行完。幂等（重复调用、或之后从析构函数调用都安全）。
+    // 调用 stop() 之后，submit/post 会抛异常。
     void stop() { shutdown(/*cancel=*/true); }
 
-    // Set the handler invoked when a post()'d task throws; default is
-    // std::terminate. Thread-safe: safe to call concurrently with tasks
-    // running — a throwing task observes either the old or the new handler
-    // (copy-on-write via atomic shared_ptr), never a torn state.
+    // 设置 post() 任务抛异常时调用的处理器；默认是 std::terminate。
+    // 线程安全：可以与正在运行的任务并发调用 —— 抛异常的任务要么看到旧处理器、
+    // 要么看到新处理器（基于 atomic shared_ptr 的写时复制），绝不会看到
+    // 被撕裂的半成品状态。
     void set_error_handler(std::function<void(std::exception_ptr)> h) {
         std::atomic_store(&error_handler_,
                           std::make_shared<const error_handler>(std::move(h)));
@@ -117,10 +117,10 @@ public:
 private:
     using error_handler = std::function<void(std::exception_ptr)>;
 
-    // --- task types ------------------------------------------------------
-    // Type-erased, move-only task. The queue owns exactly one of these at a
-    // time (unique_ptr); a worker moves it out and runs it outside the lock.
-    // `cancellable` distinguishes submit (purged on stop) from post (drained).
+    // --- 任务类型 --------------------------------------------------------
+    // 类型擦除的、只能移动的任务。队列在任何时刻只拥有其中一个（unique_ptr）；
+    // worker 把它移出队列，并在锁外执行。
+    // `cancellable` 区分 submit（stop 时清扫）与 post（排空执行）。
     struct task {
         explicit task(bool canc) : cancellable(canc) {}
         bool cancellable;
@@ -128,18 +128,18 @@ private:
         virtual void run() = 0;
     };
 
-    // Submit task: holds the packaged_task that wires the future. Destroying
-    // it without invoking breaks the promise (future -> broken_promise).
+    // submit 任务：持有接通 future 的 packaged_task。如果还没调用它就被销毁，
+    // 承诺就会被打破（future -> broken_promise）。
     template <typename R>
     struct submit_task : task {
         explicit submit_task(std::shared_ptr<std::packaged_task<R()>> pt)
             : task{/*cancellable=*/true}, pt_(std::move(pt)) {}
-        void run() override { (*pt_)(); }  // packaged_task swallows exceptions
+        void run() override { (*pt_)(); }  // packaged_task 会接住异常（存入共享状态）
         std::shared_ptr<std::packaged_task<R()>> pt_;
     };
 
-    // Post task: holds the bound callable by value (move-only OK) plus the
-    // owning pool, whose current error handler is read at run time.
+    // post 任务：按值持有绑定好的可调用对象（支持 move-only），并持有
+    // 所属线程池的指针，在运行任务时读取它当前的错误处理器。
     template <typename F>
     struct post_task : task {
         post_task(thread_pool* owner, F&& f)
@@ -159,26 +159,26 @@ private:
         F f_;
     };
 
-    // --- core ------------------------------------------------------------
-    // Worker loop: wait for a task or shutdown; exit only when stopping AND
-    // the queue is empty (so destructor drain and stop-drain both complete).
+    // --- 核心 ------------------------------------------------------------
+    // worker 循环：等待任务或关闭信号；只有当 stopping_ 为真且队列为空时才退出
+    // （这样析构时的排空和 stop() 的排空都能完成）。
     void worker_loop() {
         for (;;) {
             std::unique_ptr<task> t;
             {
                 std::unique_lock<std::mutex> lk(mtx_);
                 cv_.wait(lk, [&] { return stopping_ || !queue_.empty(); });
-                if (queue_.empty())  // stopping_ && empty -> time to exit
+                if (queue_.empty())  // stopping_ 且队列为空 -> 该退出了
                     return;
                 t = std::move(queue_.front());
                 queue_.pop_front();
             }
-            t->run();  // outside the lock: workers run concurrently
+            t->run();  // 在锁外执行：多个 worker 可以并发运行
         }
     }
 
-    // Push a fully-built task. The accept/throw contract lives here in one
-    // place: guards accepting_ under mtx_, then queues + notifies.
+    // 把一个构造好的任务压入队列。接收/抛异常的约定都集中在这一处：
+    // 在 mtx_ 保护下检查 accepting_，然后入队并通知。
     void enqueue(std::unique_ptr<task> t) {
         std::lock_guard<std::mutex> lk(mtx_);
         if (!accepting_)
@@ -187,10 +187,10 @@ private:
         cv_.notify_one();
     }
 
-    // cancel=false: drain (destructor). cancel=true: purge pending submits so
-    // their futures become broken_promise, then drain remaining posts.
-    // Idempotent: accepting_ goes false once, so a second call (e.g. stop()
-    // then destructor) is a no-op — no double join.
+    // cancel=false：排空（析构函数用）。cancel=true：清扫尚未开始的 submit
+    // 任务，让它们的 future 变成 broken_promise，然后排空剩下的 post 任务。
+    // 幂等：accepting_ 只会从 true 变成 false 一次，所以第二次调用（例如先
+    // stop() 再析构）是空操作 —— 不会重复 join。
     void shutdown(bool cancel) {
         {
             std::lock_guard<std::mutex> lk(mtx_);
@@ -199,10 +199,10 @@ private:
             accepting_ = false;
             stopping_ = true;
             if (cancel) {
-                // Erase pending submits. Pop and purge both take mtx_, so a task
-                // a worker already popped is "running" (finishes), and anything
-                // still in the queue here is destroyed -> broken_promise. Posts
-                // (cancellable=false) stay for the workers to drain.
+                // 删除队列中尚未开始的 submit 任务。弹出任务和清扫都持有 mtx_，
+                // 所以已经被 worker 弹出的任务算“正在运行”（会执行完），而此刻
+                // 仍留在队列中的可取消任务会被销毁 -> broken_promise。post 任务
+                // （cancellable=false）保留下来，交给 worker 排空。
                 auto it = std::remove_if(queue_.begin(), queue_.end(),
                                          [](const std::unique_ptr<task>& t) {
                                              return t->cancellable;
@@ -210,22 +210,22 @@ private:
                 queue_.erase(it, queue_.end());
             }
         }
-        cv_.notify_all();  // wake workers so they can exit / drain
+        cv_.notify_all();  // 叫醒所有 worker，让它们可以退出或继续排空
         for (auto& t : threads_)
             if (t.joinable())
                 t.join();
     }
 
-    // Read the current error handler (copy-on-write atomic shared_ptr).
+    // 读取当前的错误处理器（基于 atomic shared_ptr 的写时复制）。
     std::shared_ptr<const error_handler> current_error_handler() const {
         return std::atomic_load(&error_handler_);
     }
 
     std::deque<std::unique_ptr<task>> queue_;
-    std::mutex mtx_;      // guards queue_, accepting_, stopping_
+    std::mutex mtx_;      // 保护 queue_、accepting_、stopping_
     std::condition_variable cv_;
-    bool accepting_ = true;  // closed once shutdown() begins
-    bool stopping_ = false;  // workers exit when set AND queue empty
+    bool accepting_ = true;  // shutdown() 一开始就会把它置为 false，不再接收新任务
+    bool stopping_ = false;  // 该标志为 true 且队列为空时，worker 退出
     std::vector<std::thread> threads_;
     std::shared_ptr<const error_handler> error_handler_;
 };
